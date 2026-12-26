@@ -26,7 +26,71 @@ static SP<ITexture> m_tGradientInactive;
 static SP<ITexture> m_tGradientLockedActive;
 static SP<ITexture> m_tGradientLockedInactive;
 
-constexpr int       BAR_TEXT_PAD = 2;
+// everything the pixels of a title depend on
+struct STitleTextureKey {
+    std::string title;
+    std::string fontFamily;
+    int         fontSize = 0;
+    int         weight   = 0;
+    int         maxWidth = 0;
+    uint32_t    color    = 0;
+
+    bool        operator==(const STitleTextureKey&) const = default;
+};
+
+struct STitleTexture {
+    STitleTextureKey key;
+    WP<ITexture>     texture;
+};
+
+// the title textures in use. They are owned by the bars that show them.
+static std::vector<STitleTexture> titleTextures;
+
+static STitleTextureKey           titleTextureKey(const std::string& title, bool active, bool locked, float maxWidth, float monitorScale) {
+    static auto      FALLBACKFONT             = CConfigValue<std::string>("misc:font_family");
+    static auto      PTITLEFONTFAMILY         = CConfigValue<std::string>("group:groupbar:font_family");
+    static auto      PTITLEFONTSIZE           = CConfigValue<Config::INTEGER>("group:groupbar:font_size");
+    static auto      PTEXTCOLORACTIVE         = CConfigValue<Config::INTEGER>("group:groupbar:text_color");
+    static auto      PTEXTCOLORINACTIVE       = CConfigValue<Config::INTEGER>("group:groupbar:text_color_inactive");
+    static auto      PTEXTCOLORLOCKEDACTIVE   = CConfigValue<Config::INTEGER>("group:groupbar:text_color_locked_active");
+    static auto      PTEXTCOLORLOCKEDINACTIVE = CConfigValue<Config::INTEGER>("group:groupbar:text_color_locked_inactive");
+
+    static auto      PTITLEFONTWEIGHTACTIVE   = CConfigValue<Config::IComplexConfigValue>("group:groupbar:font_weight_active");
+    static auto      PTITLEFONTWEIGHTINACTIVE = CConfigValue<Config::IComplexConfigValue>("group:groupbar:font_weight_inactive");
+
+    const auto       FONTWEIGHTACTIVE   = sc<Config::CFontWeightConfigValueData*>((PTITLEFONTWEIGHTACTIVE.ptr()));
+    const auto       FONTWEIGHTINACTIVE = sc<Config::CFontWeightConfigValueData*>((PTITLEFONTWEIGHTINACTIVE.ptr()));
+
+    const CHyprColor COLORACTIVE         = CHyprColor(*PTEXTCOLORACTIVE);
+    const CHyprColor COLORINACTIVE       = *PTEXTCOLORINACTIVE == -1 ? COLORACTIVE : CHyprColor(*PTEXTCOLORINACTIVE);
+    const CHyprColor COLORLOCKEDACTIVE   = *PTEXTCOLORLOCKEDACTIVE == -1 ? COLORACTIVE : CHyprColor(*PTEXTCOLORLOCKEDACTIVE);
+    const CHyprColor COLORLOCKEDINACTIVE = *PTEXTCOLORLOCKEDINACTIVE == -1 ? COLORINACTIVE : CHyprColor(*PTEXTCOLORLOCKEDINACTIVE);
+
+    const auto       FONTFAMILY = *PTITLEFONTFAMILY != STRVAL_EMPTY ? *PTITLEFONTFAMILY : *FALLBACKFONT;
+
+    const auto       COLOR = locked ? (active ? COLORLOCKEDACTIVE : COLORLOCKEDINACTIVE) : (active ? COLORACTIVE : COLORINACTIVE);
+
+    return {
+        .title      = title,
+        .fontFamily = FONTFAMILY,
+        .fontSize   = sc<int>(*PTITLEFONTSIZE * monitorScale),
+        .weight     = sc<int>((active ? FONTWEIGHTACTIVE : FONTWEIGHTINACTIVE)->m_value),
+        .maxWidth   = sc<int>(maxWidth),
+        .color      = COLOR.getAsHex(),
+    };
+}
+
+static SP<ITexture> titleTexture(const STitleTextureKey& key) {
+    std::erase_if(titleTextures, [](const auto& t) { return t.texture.expired(); });
+
+    const auto IT = std::ranges::find(titleTextures, key, &STitleTexture::key);
+    if (IT != titleTextures.end())
+        return IT->texture.lock();
+
+    const auto TEXTURE = g_pHyprRenderer->renderText(key.title, CHyprColor(key.color), key.fontSize, false, key.fontFamily, key.maxWidth, key.weight);
+    titleTextures.emplace_back(key, TEXTURE);
+    return TEXTURE;
+}
 
 CHyprGroupBarDecoration::CHyprGroupBarDecoration(PHLWINDOW pWindow) : IHyprWindowDecoration(pWindow), m_window(pWindow) {
     static auto PENABLED   = CConfigValue<Config::INTEGER>("group:groupbar:enabled");
@@ -151,10 +215,12 @@ void CHyprGroupBarDecoration::draw(Render::CRenderContext& ctx, PHLMONITOR pMoni
     if (DESIREDHEIGHT != ASSIGNEDBOX.h)
         g_pDecorationPositioner->repositionDeco(this);
 
-    float xoff = 0;
-    float yoff = 0;
+    float                     xoff = 0;
+    float                     yoff = 0;
 
-    bool  blur = *PBLUR != 0;
+    bool                      blur = *PBLUR != 0;
+
+    std::vector<SP<ITexture>> titles;
 
     for (int i = 0; i < barsToDraw; ++i) {
         const auto WINDOWINDEX = *PSTACKED ? m_dwGroupMembers.size() - i - 1 : i;
@@ -236,21 +302,10 @@ void CHyprGroupBarDecoration::draw(Render::CRenderContext& ctx, PHLMONITOR pMoni
             }
 
             if (*PRENDERTITLES) {
-                CTitleTex* pTitleTex = textureFromTitle(m_dwGroupMembers[WINDOWINDEX]->metadata().title());
-
-                if (!pTitleTex)
-                    pTitleTex =
-                        m_titleTexs.titleTexs
-                            .emplace_back(makeUnique<CTitleTex>(
-                                m_dwGroupMembers[WINDOWINDEX].lock(),
-                                Vector2D{(m_barWidth - (*PTEXTPADDING * 2)) * pMonitor->m_scale, (*PTITLEFONTSIZE + 2L * BAR_TEXT_PAD) * pMonitor->m_scale}, pMonitor->m_scale))
-                            .get();
-
-                SP<ITexture> titleTex;
-                if (m_dwGroupMembers[WINDOWINDEX] == Desktop::focusState()->window())
-                    titleTex = GROUPLOCKED ? pTitleTex->m_texLockedActive : pTitleTex->m_texActive;
-                else
-                    titleTex = GROUPLOCKED ? pTitleTex->m_texLockedInactive : pTitleTex->m_texInactive;
+                const auto PMEMBER  = m_dwGroupMembers[WINDOWINDEX].lock();
+                const auto titleTex = titleTexture(titleTextureKey(PMEMBER->metadata().title(), PMEMBER == Desktop::focusState()->window(), GROUPLOCKED,
+                                                                   (m_barWidth - (*PTEXTPADDING * 2)) * pMonitor->m_scale - 2, pMonitor->m_scale));
+                titles.emplace_back(titleTex);
 
                 rect.y += std::ceil(((rect.height - titleTex->m_size.y) / 2.0) - (*PTEXTOFFSET * pMonitor->m_scale));
                 rect.height = titleTex->m_size.y;
@@ -272,51 +327,7 @@ void CHyprGroupBarDecoration::draw(Render::CRenderContext& ctx, PHLMONITOR pMoni
             xoff += *PINNERGAP + m_barWidth;
     }
 
-    if (*PRENDERTITLES)
-        invalidateTextures();
-}
-
-CTitleTex* CHyprGroupBarDecoration::textureFromTitle(const std::string& title) {
-    for (auto const& tex : m_titleTexs.titleTexs) {
-        if (tex->m_content == title)
-            return tex.get();
-    }
-
-    return nullptr;
-}
-
-void CHyprGroupBarDecoration::invalidateTextures() {
-    m_titleTexs.titleTexs.clear();
-}
-
-CTitleTex::CTitleTex(PHLWINDOW pWindow, const Vector2D& bufferSize, const float monitorScale) : m_content(pWindow->metadata().title()), m_windowOwner(pWindow) {
-    static auto      FALLBACKFONT             = CConfigValue<std::string>("misc:font_family");
-    static auto      PTITLEFONTFAMILY         = CConfigValue<std::string>("group:groupbar:font_family");
-    static auto      PTITLEFONTSIZE           = CConfigValue<Config::INTEGER>("group:groupbar:font_size");
-    static auto      PTEXTCOLORACTIVE         = CConfigValue<Config::INTEGER>("group:groupbar:text_color");
-    static auto      PTEXTCOLORINACTIVE       = CConfigValue<Config::INTEGER>("group:groupbar:text_color_inactive");
-    static auto      PTEXTCOLORLOCKEDACTIVE   = CConfigValue<Config::INTEGER>("group:groupbar:text_color_locked_active");
-    static auto      PTEXTCOLORLOCKEDINACTIVE = CConfigValue<Config::INTEGER>("group:groupbar:text_color_locked_inactive");
-
-    static auto      PTITLEFONTWEIGHTACTIVE   = CConfigValue<Config::IComplexConfigValue>("group:groupbar:font_weight_active");
-    static auto      PTITLEFONTWEIGHTINACTIVE = CConfigValue<Config::IComplexConfigValue>("group:groupbar:font_weight_inactive");
-
-    const auto       FONTWEIGHTACTIVE   = sc<Config::CFontWeightConfigValueData*>((PTITLEFONTWEIGHTACTIVE.ptr()));
-    const auto       FONTWEIGHTINACTIVE = sc<Config::CFontWeightConfigValueData*>((PTITLEFONTWEIGHTINACTIVE.ptr()));
-
-    const CHyprColor COLORACTIVE         = CHyprColor(*PTEXTCOLORACTIVE);
-    const CHyprColor COLORINACTIVE       = *PTEXTCOLORINACTIVE == -1 ? COLORACTIVE : CHyprColor(*PTEXTCOLORINACTIVE);
-    const CHyprColor COLORLOCKEDACTIVE   = *PTEXTCOLORLOCKEDACTIVE == -1 ? COLORACTIVE : CHyprColor(*PTEXTCOLORLOCKEDACTIVE);
-    const CHyprColor COLORLOCKEDINACTIVE = *PTEXTCOLORLOCKEDINACTIVE == -1 ? COLORINACTIVE : CHyprColor(*PTEXTCOLORLOCKEDINACTIVE);
-
-    const auto       FONTFAMILY = *PTITLEFONTFAMILY != STRVAL_EMPTY ? *PTITLEFONTFAMILY : *FALLBACKFONT;
-
-#define RENDER_TEXT(color, weight) g_pHyprRenderer->renderText(pWindow->metadata().title(), (color), *PTITLEFONTSIZE* monitorScale, false, FONTFAMILY, bufferSize.x - 2, (weight));
-    m_texActive         = RENDER_TEXT(COLORACTIVE, FONTWEIGHTACTIVE->m_value);
-    m_texInactive       = RENDER_TEXT(COLORINACTIVE, FONTWEIGHTINACTIVE->m_value);
-    m_texLockedActive   = RENDER_TEXT(COLORLOCKEDACTIVE, FONTWEIGHTACTIVE->m_value);
-    m_texLockedInactive = RENDER_TEXT(COLORLOCKEDINACTIVE, FONTWEIGHTINACTIVE->m_value);
-#undef RENDER_TEXT
+    m_titleTextures = std::move(titles);
 }
 
 static SP<ITexture> renderGradient(Config::CGradientValueData* grad) {
